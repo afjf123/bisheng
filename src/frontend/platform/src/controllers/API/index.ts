@@ -160,7 +160,12 @@ export async function readFileLibDatabase({ page = 1, pageSize = 20, name = '', 
 export async function copyLibDatabase(knowledge_id) {
   await axios.post(`/api/v1/knowledge/copy`, { knowledge_id });
 }
-
+/**
+ * 复制qa知识库
+ */
+export async function copyQaDatabase(knowledge_id) {
+  await axios.post(`/api/v1/knowledge/qa/copy`, { knowledge_id });
+}
 /**
  * 获取知识库下文件列表
  */
@@ -247,20 +252,84 @@ export async function rebUploadFile(data) {
   return await axios.post(`/api/v1/knowledge/process/rebuild`, data);
 }
 /**
- * 查看文件切片
+ * 查看文件切片（SSE 版本）
+ * 取消逻辑基于 EventSource.close()，无需 CancelToken
  */
-let cancelTokenSource = originAxios.CancelToken.source();
-export async function previewFileSplitApi(data) {
-  // 取消之前的请求
-  cancelTokenSource.cancel('Operation canceled due to new request');
+let currentEventSource = null; // 仅保留此变量用于跟踪当前连接
 
-  // 创建新的取消令牌
-  cancelTokenSource = originAxios.CancelToken.source();
-  return await axios.post(`/api/v1/knowledge/preview`, data, {
-    cancelToken: cancelTokenSource.token
-  }).then(res => {
-    return res
+// 用 fetch 实现 POST 方式的 SSE
+export function previewFileSplitApi(data, onEvent) {
+  let controller = new AbortController();
+  const signal = controller.signal;
+
+  fetch('/api/v1/knowledge/preview', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data),
+    signal,
+  }).then(response => {
+    // 如果 HTTP 响应状态不是成功（如 4xx/5xx），直接触发解析失败错误
+    if (!response.ok) {
+      onEvent('error', { 
+        code: 10952,  // 新增错误码
+        message: '文档解析失败'  // 新增错误消息
+      });
+      return;
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+
+    const readStream = async () => {
+      const { done, value } = await reader.read();
+      if (done) {
+        onEvent('closed', { message: '连接已关闭' });
+        return;
+      }
+
+      const chunk = decoder.decode(value, { stream: true });
+      const events = chunk.split('\n\n');
+      events.forEach(event => {
+        if (!event) return;
+        const lines = event.split('\n');
+        let eventType = 'message';
+        let eventData = '';
+        lines.forEach(line => {
+          if (line.startsWith('event:')) {
+            eventType = line.slice(6).trim();
+          } else if (line.startsWith('data:')) {
+            eventData += line.slice(5).trim();
+          }
+        });
+        if (eventData) {
+          const parsedData = JSON.parse(eventData);
+          // 若后端返回 error 事件，补充默认错误码（如果后端未返回 code）
+          if (eventType === 'error') {
+            onEvent(eventType, {
+              code: parsedData.code || 10952,  // 优先使用后端返回的 code，否则默认 10952
+              message: parsedData.message || '文档解析失败'  // 优先使用后端消息
+            });
+          } else {
+            onEvent(eventType, parsedData);
+          }
+        }
+      });
+
+      readStream();
+    };
+
+    readStream();
+  }).catch(err => {
+    if (err.name !== 'AbortError') {
+      // 网络错误或连接失败时，也返回解析失败错误
+      onEvent('error', {
+        code: 10952,
+        message: '文档解析失败'
+      });
+    }
   });
+
+  return () => controller.abort();
 }
 
 /**
